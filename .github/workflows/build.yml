@@ -1,0 +1,25 @@
+name: Build Windows EXE
+
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: pip install pyinstaller openpyxl reportlab pywin32
+
+      - name: Gerar executavel
+        run: pyinstaller --onefile --noconsole --name "Auto RPS" edivaldo.py
+
+      - name: Disponibilizar EXE para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeradorPlanilhas-Windows
+          path: dist/GeradorPlanilhas.exe
