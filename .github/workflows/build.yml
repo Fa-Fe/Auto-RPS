@@ -16,10 +16,15 @@ jobs:
         run: pip install pyinstaller openpyxl reportlab pywin32
 
       - name: Gerar executavel
-        run: pyinstaller --onefile --noconsole --name "Auto RPS" autorps.py
+        run: >
+          pyinstaller --onefile --noconsole
+          --name "Auto RPS"
+          --hidden-import=openpyxl
+          --hidden-import=win32com.client
+          interface.py
 
       - name: Disponibilizar EXE para download
         uses: actions/upload-artifact@v4
         with:
-          name: Auto RPS-Windows
+          name: Auto-RPS-Windows
           path: dist/Auto RPS.exe
