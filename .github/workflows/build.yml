@@ -15,10 +15,19 @@ jobs:
       - name: Instalar dependencias
         run: pip install pyinstaller openpyxl reportlab pywin32
 
+      - name: Verificar arquivos
+        run: |
+          $arquivos = (Get-ChildItem -File).Name
+          $arquivos
+          if (-not ($arquivos -ccontains "interface.py")) { throw "interface.py nao encontrado (verifique o nome exato em minusculas)!" }
+          if (-not ($arquivos -ccontains "autorps.py")) { throw "autorps.py nao encontrado (verifique o nome exato em minusculas)!" }
+
       - name: Gerar executavel
         run: >
           pyinstaller --onefile --noconsole
           --name "Auto RPS"
+          --paths .
+          --hidden-import=autorps
           --hidden-import=openpyxl
           --hidden-import=win32com.client
           interface.py
