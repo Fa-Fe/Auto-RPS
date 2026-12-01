@@ -15,7 +15,7 @@ import zipfile
 # --- TEXTOS DAS LINHAS (DEFINA MANUALMENTE AQUI NO CÓDIGO) ---
 linha_original = "TOTAL MENSAL À FATURAR"
 linha_de_baixo = "TOTAL MENSAL À FATURAR (período: entre {data_inicio_mes} e {data_fim_mes})"
-linha_observacao = "obs.: Período de {data_inicio} a {data_fim}"
+linha_observacao = "OBS: Estão sendo faturados apenas {dias_cobrados} dias em decorrência do término do contrato."
 
 MESES = (
     ("JAN", "Janeiro"),
@@ -293,10 +293,14 @@ def formatar_texto_linha_baixo(template, ano, mes, data_inicio, data_fim):
     return texto
 
 
-def formatar_texto_observacao(template, data_inicio, data_fim):
-    ## Preenche na linha de observação (exibida apenas no último mês) as datas iniciais/finais do contrato. ##
+def formatar_texto_observacao(template, data_inicio, data_fim, dias_cobrados=None):
+    ## Preenche na linha de observação (exibida apenas no último mês, se quebrado) os dias cobrados e datas. ##
     if not template:
         return None
+
+    if dias_cobrados is None:
+        dias_cobrados = calcular_cobranca_mes(data_fim.year, data_fim.month, data_inicio, data_fim, 1.0)["dias_cobrados"]
+    dias_str = str(int(dias_cobrados))
 
     ini_str = data_inicio.strftime("%d/%m/%Y")
     fim_str = data_fim.strftime("%d/%m/%Y")
@@ -305,6 +309,8 @@ def formatar_texto_observacao(template, data_inicio, data_fim):
 
     texto = str(template)
     substituicoes = (
+        ("{dias_cobrados}", dias_str),
+        ("{dias}", dias_str),
         ("{data_inicio}", ini_str),
         ("{datainicio}", ini_str),
         ("{data_inicio_contrato}", ini_str),
@@ -1244,7 +1250,6 @@ def processar_periodo(
 
     # Carrega a matriz .ods 1 única vez em memória para evitar reabrir/descompactar o ZIP a cada mês
     matriz_ods_memoria = _carregar_matriz_ods_em_memoria(caminho_original) if extensao == ".ods" else None
-    texto_obs_final = formatar_texto_observacao(linha_observacao, data_inicio, data_fim)
 
     arquivos_criados = 0
     arquivos_pulados = 0
@@ -1292,7 +1297,13 @@ def processar_periodo(
             texto_baixo_mes = formatar_texto_linha_baixo(
                 linha_de_baixo, novo_ano, novo_idx_mes + 1, data_inicio, data_fim
             )
-            obs_mes = texto_obs_final if total_mes == total_mes_fim else None
+            obs_mes = (
+                formatar_texto_observacao(
+                    linha_observacao, data_inicio, data_fim, dias_cobrados=info_mes_atual["dias_cobrados"]
+                )
+                if (total_mes == total_mes_fim and not info_mes_atual["eh_mes_cheio"])
+                else None
+            )
             fator_mes = info_mes_atual["valor_cobrado"]  # 1.0 se cheio, ou (dias / base) se quebrado
             for c in lista_celulas_alvo:
                 alteracoes_mes.append({
