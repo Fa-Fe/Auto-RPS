@@ -16,7 +16,7 @@ jobs:
         run: pip install pyinstaller openpyxl reportlab pywin32
 
       - name: Gerar executavel
-        run: pyinstaller --onefile --noconsole --name "Auto RPS" edivaldo.py
+        run: pyinstaller --onefile --noconsole --name "Auto RPS" autorps.py
 
       - name: Disponibilizar EXE para download
         uses: actions/upload-artifact@v4
