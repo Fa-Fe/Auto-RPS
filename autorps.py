@@ -1,5 +1,6 @@
 from pathlib import Path
 from datetime import date
+from functools import lru_cache
 import calendar
 import colorsys
 import copy
@@ -13,8 +14,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 # --- TEXTOS DAS LINHAS (DEFINA MANUALMENTE AQUI NO CÓDIGO) ---
-linha_original = "TOTAL MENSAL À FATURAR"
-linha_de_baixo = "TOTAL MENSAL À FATURAR (período: entre {data_inicio_mes} e {data_fim_mes})"
+linha_original = "TOTAL MENSAL"
+linha_de_baixo = "TOTAL À FATURAR"
 linha_observacao = "OBS: Estão sendo faturados apenas {dias_cobrados} dias em decorrência do término do contrato."
 
 MESES = (
@@ -42,12 +43,12 @@ NOME_PADRAO_PASTA_PDF = "1 P. D. F"
 
 # Expressões regulares pré-compiladas para evitar recompilação em loops
 _RE_DIGITOS = re.compile(r"\D")
+_RE_SEP_DATA = re.compile(r"[/\-.]")
 _RE_NAO_NUM_MOEDA = re.compile(r"[^\d,.\-]")
 _RE_SO_MOEDA = re.compile(r"[R$\s\d.,\-]+")
 _RE_SUFIXO_DIAS = re.compile(r"\s+\d+\s*dias?$", re.IGNORECASE)
 _RE_XMLNS = re.compile(r'xmlns:([a-zA-Z0-9_\-]+)="([^"]+)"')
 _RE_DOC_CONTENT = re.compile(r"<office:document-content\b[^>]*>")
-_RE_COORD = re.compile(r"([A-Z]+)(\d+)")
 
 # Namespaces OpenDocument (.ods)
 _NS_TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
@@ -81,13 +82,10 @@ def normalizar_texto(texto):
     return sem_acento.upper().strip()
 
 
-def formatar_moeda_brl(valor, com_simbolo=True):
-    ## Formata float no padrão brasileiro (ex: 'R$ 1.234,56' ou '1.234,56'). ##
+def formatar_moeda_brl(valor):
+    ## Formata float no padrão brasileiro (ex: 'R$ 1.234,56'). ##
     num_fmt = f"{float(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-    return f"R$ {num_fmt}" if com_simbolo else num_fmt
-
-
-_formatar_moeda_brl = formatar_moeda_brl
+    return f"R$ {num_fmt}"
 
 
 def _converter_texto_moeda(texto):
@@ -112,6 +110,16 @@ def _converter_texto_moeda(texto):
         return None
 
 
+@lru_cache(maxsize=32)
+def _regex_mes(mes_antigo):
+    return re.compile(re.escape(mes_antigo), re.IGNORECASE)
+
+
+@lru_cache(maxsize=32)
+def _regex_ano(ano_antigo):
+    return re.compile(rf"\b{ano_antigo}\b")
+
+
 def substituir_mes_e_ano(texto, mes_antigo, mes_novo, ano_antigo, ano_novo):
     ## Substitui o mês (mantendo caixa) e o ano (se tiver mudado). ##
     if mes_antigo.lower() != mes_novo.lower():
@@ -127,10 +135,10 @@ def substituir_mes_e_ano(texto, mes_antigo, mes_novo, ano_antigo, ano_novo):
                 return mes_cap
             return mes_lower
 
-        texto = re.sub(re.escape(mes_antigo), repl, texto, flags=re.IGNORECASE)
+        texto = _regex_mes(mes_antigo).sub(repl, texto)
 
     if ano_novo != ano_antigo:
-        texto = re.sub(rf"\b{ano_antigo}\b", str(ano_novo), texto)
+        texto = _regex_ano(ano_antigo).sub(str(ano_novo), texto)
 
     return texto
 
@@ -162,10 +170,10 @@ def interpretar_data(texto):
     limpo = texto.strip()
     apenas_digitos = _RE_DIGITOS.sub("", limpo)
 
-    if len(apenas_digitos) == 8 and (limpo.isdigit() or not re.search(r"[/\-.]", limpo)):
+    if len(apenas_digitos) == 8 and (limpo.isdigit() or not _RE_SEP_DATA.search(limpo)):
         return date(int(apenas_digitos[4:8]), int(apenas_digitos[2:4]), int(apenas_digitos[0:2]))
 
-    partes = re.split(r"[/\-.]", limpo)
+    partes = _RE_SEP_DATA.split(limpo)
     if len(partes) != 3:
         raise ValueError("Use o formato DD/MM/AAAA.")
 
@@ -223,20 +231,8 @@ def obter_pasta_exercicio(base_exercicios, ano):
     return nova_pasta
 
 
-def encontrar_pasta_mes(pasta_pdfs_raiz, indice_mes):
-    ## Procura ou cria a pasta do mês (ex: '1 JANEIRO', '3 MARCO') dentro da pasta de PDFs. ##
-    nome_mes_norm = normalizar_texto(MESES[indice_mes][1])
-    for item in pasta_pdfs_raiz.iterdir():
-        if item.is_dir() and nome_mes_norm in normalizar_texto(item.name):
-            return item
-
-    nova_pasta = pasta_pdfs_raiz / f"{indice_mes + 1} {nome_mes_norm}"
-    nova_pasta.mkdir(parents=True, exist_ok=True)
-    return nova_pasta
-
-
 def obter_pasta_pdfs(pasta_exercicio):
-    ## Procura/cria a pasta '1 P. D. F' e garante as 12 subpastas mensais, retornando (pasta_pdfs, mapa_meses). ##
+    ## Procura/cria a pasta '1 P. D. F' e garante as 12 subpastas mensais, retornando mapa_meses. ##
     pasta_pdfs = encontrar_ou_criar_subpasta(
         pasta_exercicio, CANDIDATOS_PASTA_PDF, NOME_PADRAO_PASTA_PDF
     )
@@ -249,7 +245,7 @@ def obter_pasta_pdfs(pasta_exercicio):
             achada = pasta_pdfs / f"{idx + 1} {nome_mes_norm}"
             achada.mkdir(parents=True, exist_ok=True)
         mapa_meses[idx] = achada
-    return pasta_pdfs, mapa_meses
+    return mapa_meses
 
 
 def obter_pasta_planilha_novo_ano(pasta_exercicio, nome_pasta, outro_nome_pasta):
@@ -260,6 +256,14 @@ def obter_pasta_planilha_novo_ano(pasta_exercicio, nome_pasta, outro_nome_pasta)
 
 # --- FORMATAÇÃO DE TEXTOS E CORES DAS LINHAS ---
 
+def _substituir_variaveis(template, substituicoes):
+    texto = str(template)
+    for chave, valor in substituicoes:
+        if chave in texto.lower():
+            texto = re.sub(re.escape(chave), valor, texto, flags=re.IGNORECASE)
+    return texto
+
+
 def formatar_texto_linha_baixo(template, ano, mes, data_inicio, data_fim):
     ## Preenche na linha de baixo os dias reais do calendário para aquele mês (ex: 10/10 e 31/10). ##
     dia_ini_cal = data_inicio.day if (ano, mes) == (data_inicio.year, data_inicio.month) else 1
@@ -268,62 +272,35 @@ def formatar_texto_linha_baixo(template, ano, mes, data_inicio, data_fim):
         if (ano, mes) == (data_fim.year, data_fim.month)
         else calendar.monthrange(ano, mes)[1]
     )
-
     data_ini_curta = f"{dia_ini_cal:02d}/{mes:02d}"
     data_fim_curta = f"{dia_fim_cal:02d}/{mes:02d}"
-    data_ini_completa = f"{dia_ini_cal:02d}/{mes:02d}/{ano:04d}"
-    data_fim_completa = f"{dia_fim_cal:02d}/{mes:02d}/{ano:04d}"
-
-    texto = str(template)
-    substituicoes = (
-        ("{data_inicio_mes}", data_ini_curta),
-        ("{data_fim_mes}", data_fim_curta),
-        ("{datainicio}", data_ini_curta),
-        ("{data_inicio}", data_ini_curta),
-        ("{datafim}", data_fim_curta),
-        ("{data_fim}", data_fim_curta),
-        ("{fim do mes}", data_fim_curta),
-        ("{fim_do_mes}", data_fim_curta),
-        ("{data_inicio_completa}", data_ini_completa),
-        ("{data_fim_completa}", data_fim_completa),
+    return _substituir_variaveis(
+        template,
+        (
+            ("{data_inicio_mes}", data_ini_curta),
+            ("{data_fim_mes}", data_fim_curta),
+            ("{data_inicio_completa}", f"{data_ini_curta}/{ano:04d}"),
+            ("{data_fim_completa}", f"{data_fim_curta}/{ano:04d}"),
+        ),
     )
-    for chave, valor in substituicoes:
-        if chave in texto.lower():
-            texto = re.sub(re.escape(chave), valor, texto, flags=re.IGNORECASE)
-    return texto
 
 
 def formatar_texto_observacao(template, data_inicio, data_fim, dias_cobrados=None):
     ## Preenche na linha de observação (exibida apenas no último mês, se quebrado) os dias cobrados e datas. ##
     if not template:
         return None
-
     if dias_cobrados is None:
-        dias_cobrados = calcular_cobranca_mes(data_fim.year, data_fim.month, data_inicio, data_fim, 1.0)["dias_cobrados"]
+        dias_cobrados = calcular_dias_mes(data_fim.year, data_fim.month, data_inicio, data_fim)["dias_cobrados"]
     dias_str = str(int(dias_cobrados))
-
-    ini_str = data_inicio.strftime("%d/%m/%Y")
-    fim_str = data_fim.strftime("%d/%m/%Y")
-    ini_curta = data_inicio.strftime("%d/%m")
-    fim_curta = data_fim.strftime("%d/%m")
-
-    texto = str(template)
-    substituicoes = (
-        ("{dias_cobrados}", dias_str),
-        ("{dias}", dias_str),
-        ("{data_inicio}", ini_str),
-        ("{datainicio}", ini_str),
-        ("{data_inicio_contrato}", ini_str),
-        ("{data_fim}", fim_str),
-        ("{datafim}", fim_str),
-        ("{data_fim_contrato}", fim_str),
-        ("{data_inicio_curta}", ini_curta),
-        ("{data_fim_curta}", fim_curta),
+    return _substituir_variaveis(
+        template,
+        (
+            ("{dias_cobrados}", dias_str),
+            ("{dias}", dias_str),
+            ("{data_inicio}", data_inicio.strftime("%d/%m/%Y")),
+            ("{data_fim}", data_fim.strftime("%d/%m/%Y")),
+        ),
     )
-    for chave, valor in substituicoes:
-        if chave in texto.lower():
-            texto = re.sub(re.escape(chave), valor, texto, flags=re.IGNORECASE)
-    return texto
 
 
 def _escurecer_cor_hex(cor_hex, reducao_luminosidade=0.12):
@@ -505,8 +482,11 @@ def _obter_celula_coluna_ods(linha_elem, coluna_alvo):
 
 
 def _criar_linha_observacao_ods(root, linha_referencia_elem, texto_obs):
-    ## Cria a linha de observação ("obs.: ...") abaixo da linha duplicada no .ods. ##
+    ## Cria a linha de observação ("OBS: ...") abaixo da linha duplicada no .ods, sempre alinhada à esquerda. ##
     attr_table_style = f"{{{_NS_TABLE}}}style-name"
+    attr_style_name = f"{{{_NS_STYLE}}}name"
+    nome_estilo_obs = "ce_obs_esquerda"
+
     linha_obs = ET.Element(f"{{{_NS_TABLE}}}table-row")
     if attr_table_style in linha_referencia_elem.attrib:
         linha_obs.attrib[attr_table_style] = linha_referencia_elem.attrib[attr_table_style]
@@ -517,8 +497,22 @@ def _criar_linha_observacao_ods(root, linha_referencia_elem, texto_obs):
 
     auto_styles = root.find(f".//{{{_NS_OFFICE}}}automatic-styles")
     if auto_styles is not None:
-        if any(st.attrib.get(f"{{{_NS_STYLE}}}name") == "ce22" for st in auto_styles.findall(f"{{{_NS_STYLE}}}style")):
-            cel_obs.attrib[attr_table_style] = "ce22"
+        if not any(st.attrib.get(attr_style_name) == nome_estilo_obs for st in auto_styles.findall(f"{{{_NS_STYLE}}}style")):
+            est_obs = ET.SubElement(auto_styles, f"{{{_NS_STYLE}}}style")
+            est_obs.attrib[attr_style_name] = nome_estilo_obs
+            est_obs.attrib[f"{{{_NS_STYLE}}}family"] = "table-cell"
+            est_obs.attrib[f"{{{_NS_STYLE}}}parent-style-name"] = "Default"
+
+            cell_props = ET.SubElement(est_obs, f"{{{_NS_STYLE}}}table-cell-properties")
+            cell_props.attrib[f"{{{_NS_STYLE}}}text-align-source"] = "fix"
+            cell_props.attrib[f"{{{_NS_FO}}}wrap-option"] = "no-wrap"
+            cell_props.attrib[f"{{{_NS_STYLE}}}direction"] = "ltr"
+
+            par_props = ET.SubElement(est_obs, f"{{{_NS_STYLE}}}paragraph-properties")
+            par_props.attrib[f"{{{_NS_FO}}}text-align"] = "start"
+            par_props.attrib[f"{{{_NS_FO}}}margin-left"] = "0cm"
+
+        cel_obs.attrib[attr_table_style] = nome_estilo_obs
 
     ET.SubElement(cel_obs, f"{{{_NS_TEXT}}}p").text = texto_obs
     cel_vazia = ET.SubElement(linha_obs, f"{{{_NS_TABLE}}}table-cell")
@@ -529,7 +523,7 @@ def _criar_linha_observacao_ods(root, linha_referencia_elem, texto_obs):
 def _alterar_celulas_xml_ods(texto_xml, alteracoes_celulas):
     ##
     # Duplica a linha da célula selecionada em cada aba, preservando o valor original na linha de cima,
-    # aplicando texto + 1 tom mais escuro + valor calculado na linha de baixo e observação no último mês.
+    # aplicando texto + 1 tom mais escuro + fórmula proporcional na linha de baixo e observação no último mês.
     ##
     lista_alt = _normalizar_lista_alteracoes(alteracoes_celulas)
     if not lista_alt:
@@ -544,8 +538,12 @@ def _alterar_celulas_xml_ods(texto_xml, alteracoes_celulas):
     root = ET.fromstring(texto_xml.encode("utf-8"))
     tabelas = root.findall(f".//{{{_NS_TABLE}}}table")
     attr_rep_lin = f"{{{_NS_TABLE}}}number-rows-repeated"
+    attr_formula = f"{{{_NS_TABLE}}}formula"
     attr_val = f"{{{_NS_OFFICE}}}value"
     attr_type = f"{{{_NS_OFFICE}}}value-type"
+    attr_currency = f"{{{_NS_OFFICE}}}currency"
+    attr_calcext_type = f"{{{_NS_CALCEXT}}}value-type"
+    usou_formula_of = False
 
     for alt in lista_alt:
         idx_aba = alt.get("idx_aba", 0)
@@ -555,7 +553,8 @@ def _alterar_celulas_xml_ods(texto_xml, alteracoes_celulas):
         tabela = tabelas[idx_aba]
         linha_alvo = int(alt["linha"])
         coluna_alvo = int(alt.get("coluna", 1))
-        novo_valor = round(float(alt["novo_valor"]), 2) if alt.get("novo_valor") is not None else None
+        dias_cobrados = alt.get("dias_cobrados")
+        dias_base = alt.get("dias_base")
         txt_lin_orig = alt.get("texto_linha_original", linha_original)
         txt_lin_baixo = alt.get("texto_linha_baixo", linha_de_baixo)
         txt_lin_obs = alt.get("texto_linha_observacao")
@@ -575,24 +574,22 @@ def _alterar_celulas_xml_ods(texto_xml, alteracoes_celulas):
                 # 1) Linha original: atualiza apenas o texto, mantendo valor/fórmula intactos
                 _atualizar_rotulo_texto_linha_ods(linha_elem, coluna_alvo, txt_lin_orig)
 
-                # 2) Linha de baixo: texto de período, 1 tom mais escuro e valor calculado
+                # 2) Linha de baixo: texto de período, 1 tom mais escuro e fórmula proporcional
                 _atualizar_rotulo_texto_linha_ods(nova_linha_elem, coluna_alvo, txt_lin_baixo)
                 _aplicar_tom_mais_escuro_linha_ods(root, nova_linha_elem)
 
-                if novo_valor is not None:
+                if dias_cobrados is not None and dias_base:
                     cel_val = _obter_celula_coluna_ods(nova_linha_elem, coluna_alvo)
                     if cel_val is not None:
                         for k in list(cel_val.attrib.keys()):
-                            if k.endswith("formula"):
+                            if k.endswith("formula") or k in (attr_val, attr_type, attr_currency, attr_calcext_type):
                                 del cel_val.attrib[k]
+                        for filho in list(cel_val):
+                            cel_val.remove(filho)
 
-                        texto_antigo = "".join(cel_val.itertext()).strip()
-                        tem_rs = ("R$" in texto_antigo) or ("R$" in str(alt.get("texto_original", "")))
-                        novo_texto = formatar_moeda_brl(novo_valor, com_simbolo=tem_rs)
-
-                        if attr_val in cel_val.attrib or cel_val.attrib.get(attr_type) in ("float", "currency"):
-                            cel_val.attrib[attr_val] = f"{novo_valor:.2f}"
-                        _definir_texto_celula_ods(cel_val, novo_texto)
+                        coord_orig = indices_para_coordenada(linha_alvo, coluna_alvo)
+                        cel_val.attrib[attr_formula] = f"of:=[.{coord_orig}]*{int(dias_cobrados)}/{int(dias_base)}"
+                        usou_formula_of = True
 
                 pos_linha = list(tabela).index(linha_elem)
                 tabela.insert(pos_linha + 1, nova_linha_elem)
@@ -615,6 +612,8 @@ def _alterar_celulas_xml_ods(texto_xml, alteracoes_celulas):
 
     xml_saida = ET.tostring(root, encoding="utf-8", xml_declaration=False).decode("utf-8")
     if cabecalho_original:
+        if usou_formula_of and "xmlns:of=" not in cabecalho_original:
+            cabecalho_original = cabecalho_original[:-1] + ' xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">'
         xml_saida = _RE_DOC_CONTENT.sub(cabecalho_original, xml_saida, count=1)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + xml_saida
 
@@ -647,13 +646,6 @@ def _salvar_ods_de_matriz(itens_matriz, caminho_destino, mes_antigo, mes_novo, a
                 zout.writestr(novo_info, dados)
 
 
-def duplicar_ods(caminho_base, caminho_destino, mes_antigo, mes_novo, ano_antigo, ano_novo, alteracao_celula=None):
-    itens_matriz = _carregar_matriz_ods_em_memoria(caminho_base)
-    _salvar_ods_de_matriz(
-        itens_matriz, caminho_destino, mes_antigo, mes_novo, ano_antigo, ano_novo, alteracao_celula
-    )
-
-
 def duplicar_xlsx(caminho_base, caminho_destino, mes_antigo, mes_novo, ano_antigo, ano_novo, alteracao_celula=None):
     openpyxl = _importar_openpyxl()
     lista_alt = _normalizar_lista_alteracoes(alteracao_celula)
@@ -676,7 +668,8 @@ def duplicar_xlsx(caminho_base, caminho_destino, mes_antigo, mes_novo, ano_antig
         sheet_alvo = wb.worksheets[idx_aba]
         lin = int(alt["linha"])
         col = int(alt.get("coluna", 1))
-        novo_valor = round(float(alt["novo_valor"]), 2) if alt.get("novo_valor") is not None else None
+        dias_cobrados = alt.get("dias_cobrados")
+        dias_base = alt.get("dias_base")
         max_col = max(sheet_alvo.max_column, col)
         txt_lin_orig = alt.get("texto_linha_original", linha_original)
         txt_lin_baixo = alt.get("texto_linha_baixo", linha_de_baixo)
@@ -738,18 +731,17 @@ def duplicar_xlsx(caminho_base, caminho_destino, mes_antigo, mes_novo, ano_antig
             sheet_alvo.cell(row=lin, column=c_txt).value = txt_lin_orig
             sheet_alvo.cell(row=lin + 1, column=c_txt).value = txt_lin_baixo
 
-        if novo_valor is not None:
+        if dias_cobrados is not None and dias_base:
             cel_val = sheet_alvo.cell(row=lin + 1, column=col)
-            if isinstance(cel_val.value, str) and not cel_val.value.strip().startswith("="):
-                tem_rs = ("R$" in cel_val.value) or ("R$" in str(alt.get("texto_original", "")))
-                cel_val.value = formatar_moeda_brl(novo_valor, com_simbolo=tem_rs)
-            else:
-                cel_val.value = novo_valor
-                if not cel_val.number_format or cel_val.number_format == "General":
-                    cel_val.number_format = "R$ #,##0.00"
+            coord_orig = indices_para_coordenada(lin, col)
+            cel_val.value = f"={coord_orig}*{int(dias_cobrados)}/{int(dias_base)}"
+            if not cel_val.number_format or cel_val.number_format == "General":
+                cel_val.number_format = "R$ #,##0.00"
 
         if txt_lin_obs:
-            sheet_alvo.cell(row=lin + 2, column=(colunas_texto[0] if colunas_texto else 1)).value = txt_lin_obs
+            cel_obs = sheet_alvo.cell(row=lin + 2, column=(colunas_texto[0] if colunas_texto else 1))
+            cel_obs.value = txt_lin_obs
+            cel_obs.alignment = openpyxl.styles.Alignment(horizontal="left")
 
         for min_r, min_c, max_r, max_c in novos_merges:
             sheet_alvo.merge_cells(
@@ -893,30 +885,8 @@ def indice_para_coluna(col_idx):
     return resultado
 
 
-def coluna_para_indice(col_str):
-    limpo = col_str.strip().upper()
-    if not limpo or not limpo.isalpha():
-        raise ValueError(f"Coluna inválida: '{col_str}'")
-    resultado = 0
-    for ch in limpo:
-        resultado = resultado * 26 + (ord(ch) - 64)
-    return resultado
-
-
 def indices_para_coordenada(linha, coluna):
     return f"{indice_para_coluna(coluna)}{int(linha)}"
-
-
-def coordenada_para_indices(coord_str):
-    limpo = coord_str.strip().upper().replace("$", "")
-    m = _RE_COORD.fullmatch(limpo)
-    if not m:
-        raise ValueError("Use o formato ColunaLinha (ex: E86, F40).")
-    col_str, lin_str = m.groups()
-    linha, coluna = int(lin_str), coluna_para_indice(col_str)
-    if linha < 1 or coluna < 1:
-        raise ValueError("Linha e coluna devem ser maiores que zero.")
-    return linha, coluna
 
 
 def ler_celulas_planilha(caminho_original):
@@ -1050,84 +1020,73 @@ def obter_contexto_linha(aba_dict, linha, col_alvo=None):
     return " | ".join(partes) if partes else f"Linha {linha}"
 
 
-def encontrar_candidatos_total(abas):
-    ## Retorna (lista_totais, lista_todos_numericos, melhor_padrao). ##
+def detectar_sugestoes_por_aba(abas):
+    ## Sugere inicialmente até 1 célula de Total por aba (quando encontrada). ##
     palavras_alta = ("TOTAL MENSAL", "TOTAL GERAL", "VALOR TOTAL", "VALOR MENSAL", "LIQUIDO")
     palavras_media = ("TOTAL", "SUBTOTAL", "RESUMO", "CUSTO", "VALOR")
 
-    todos_numericos = []
-    apenas_totais = []
+    por_aba = {}
+    fallback_geral = None
 
     for idx_aba, aba in enumerate(abas):
+        cache_linha = {}
         for (lin, col), info in sorted(aba["celulas"].items()):
             val = info["valor"]
             if val is None or val <= 0:
                 continue
-            desc = obter_contexto_linha(aba, lin, col)
-            desc_norm = normalizar_texto(desc)
+
+            if lin not in cache_linha:
+                desc = obter_contexto_linha(aba, lin)
+                desc_norm = normalizar_texto(desc)
+                if any(p in desc_norm for p in palavras_alta):
+                    prio = 1
+                elif any(p in desc_norm for p in palavras_media):
+                    prio = 2
+                else:
+                    prio = 3
+                cache_linha[lin] = (desc, prio)
+
+            desc, prioridade = cache_linha[lin]
             txt_cel = info["texto"].strip()
-            parece_moeda = ("R$" in txt_cel) or ("," in txt_cel) or (val >= 50)
 
-            if any(p in desc_norm for p in palavras_alta):
-                prioridade = 1
-            elif any(p in desc_norm for p in palavras_media):
-                prioridade = 2
-            else:
-                prioridade = 3
-
-            item = {
-                "idx_aba": idx_aba,
-                "nome_aba": aba["nome_aba"],
-                "coord": info["coord"],
-                "linha": lin,
-                "coluna": col,
-                "texto": txt_cel,
-                "valor": val,
-                "descricao": desc,
-                "prioridade": prioridade,
-            }
             if prioridade in (1, 2):
-                apenas_totais.append(item)
-            if parece_moeda or prioridade in (1, 2):
-                todos_numericos.append(item)
+                atual = por_aba.get(idx_aba)
+                if atual is None or prioridade <= atual["prioridade"]:
+                    por_aba[idx_aba] = {
+                        "idx_aba": idx_aba,
+                        "nome_aba": aba["nome_aba"],
+                        "coord": info["coord"],
+                        "linha": lin,
+                        "coluna": col,
+                        "texto": txt_cel,
+                        "valor": val,
+                        "descricao": desc,
+                        "prioridade": prioridade,
+                    }
+            elif ("R$" in txt_cel) or ("," in txt_cel) or (val >= 50):
+                fallback_geral = {
+                    "idx_aba": idx_aba,
+                    "nome_aba": aba["nome_aba"],
+                    "coord": info["coord"],
+                    "linha": lin,
+                    "coluna": col,
+                    "texto": txt_cel,
+                    "valor": val,
+                    "descricao": desc,
+                    "prioridade": 3,
+                }
 
-    p1 = [x for x in apenas_totais if x["prioridade"] == 1]
-    melhor_padrao = (p1 or apenas_totais or todos_numericos or [None])[-1]
-    return apenas_totais, todos_numericos, melhor_padrao
-
-
-def detectar_sugestoes_por_aba(abas):
-    ## Sugere inicialmente até 1 célula de Total por aba (quando encontrada). ##
-    apenas_totais, _, melhor_geral = encontrar_candidatos_total(abas)
-    por_aba = {}
-    for item in apenas_totais:
-        idx = item["idx_aba"]
-        if idx not in por_aba or item["prioridade"] <= por_aba[idx]["prioridade"]:
-            por_aba[idx] = item
-    if not por_aba and melhor_geral:
-        por_aba[melhor_geral["idx_aba"]] = melhor_geral
+    if not por_aba and fallback_geral:
+        por_aba[fallback_geral["idx_aba"]] = fallback_geral
     return por_aba
 
 
-def extrair_valor_mensal_planilha(caminho_original, valor_padrao=1000.0):
-    ## Lê o valor de 'TOTAL MENSAL' ou 'TOTAL GERAL' reutilizando ler_celulas_planilha. ##
-    try:
-        abas = ler_celulas_planilha(caminho_original)
-        _, _, melhor = encontrar_candidatos_total(abas)
-        if melhor and melhor["valor"] > 0:
-            return float(melhor["valor"]), f"Planilha ({melhor['descricao']})"
-    except Exception:
-        pass
-    return float(valor_padrao), f"Valor base padrão ({formatar_moeda_brl(valor_padrao)})"
+# --- CÁLCULO DE DIAS DO MÊS (MÊS CHEIO X MÊS QUEBRADO) ---
 
-
-# --- CÁLCULO DE COBRANÇA (MÊS CHEIO X MÊS QUEBRADO) ---
-
-def calcular_cobranca_mes(ano, mes, data_inicio, data_fim, valor_mensal):
+def calcular_dias_mes(ano, mes, data_inicio, data_fim):
     ##
     # - Fevereiro (mes == 2): base de 28 dias.
     # - Demais meses: base de 30 dias (dia 31 não é cobrado em mês quebrado).
-    # - Mês cheio: 100% do valor_mensal; Mês quebrado: (valor_mensal / dias_base) * dias_cobrados.
     ##
     dias_base = 28 if mes == 2 else 30
     dia_ini = data_inicio.day if (ano, mes) == (data_inicio.year, data_inicio.month) else 1
@@ -1137,56 +1096,12 @@ def calcular_cobranca_mes(ano, mes, data_inicio, data_fim, valor_mensal):
     eh_mes_cheio = dias_cobrados >= dias_base
     if eh_mes_cheio:
         dias_cobrados = dias_base
-        valor_cobrado = float(valor_mensal)
-    else:
-        valor_cobrado = (float(valor_mensal) / dias_base) * dias_cobrados
 
     return {
-        "ano": ano,
-        "mes": mes,
-        "sigla_mes": MESES[mes - 1][0],
-        "nome_mes": MESES[mes - 1][1],
         "dias_base": dias_base,
-        "dia_ini": dia_ini,
-        "dia_fim": dia_fim,
         "dias_cobrados": dias_cobrados,
         "eh_mes_cheio": eh_mes_cheio,
-        "valor_mensal": float(valor_mensal),
-        "valor_cobrado": valor_cobrado,
     }
-
-
-def imprimir_simulacao_cobranca(data_inicio, data_fim, valor_mensal, origem_valor="Simulação"):
-    ## Imprime no terminal o detalhamento do valor cobrado mês a mês. ##
-    print("\n" + "=" * 78)
-    print("CÁLCULO DE COBRANÇA POR PERÍODO")
-    print("=" * 78)
-    print(f"Período: {data_inicio.strftime('%d/%m/%Y')} até {data_fim.strftime('%d/%m/%Y')}")
-    print(f"Valor mensal cheio considerado: {formatar_moeda_brl(valor_mensal)} ({origem_valor})")
-    print("-" * 78)
-    print(f"{'MÊS/ANO':<12} | {'TIPO':<14} | {'DIAS COBRADOS':<26} | {'VALOR A COBRAR':>16}")
-    print("-" * 78)
-
-    total_mes_inicio = data_inicio.year * 12 + (data_inicio.month - 1)
-    total_mes_fim = data_fim.year * 12 + (data_fim.month - 1)
-    soma_total = 0.0
-
-    for total_mes in range(total_mes_inicio, total_mes_fim + 1):
-        ano, mes = total_mes // 12, (total_mes % 12) + 1
-        info = calcular_cobranca_mes(ano, mes, data_inicio, data_fim, valor_mensal)
-        soma_total += info["valor_cobrado"]
-
-        ref = f"{info['sigla_mes']}/{ano}"
-        tipo = "MÊS CHEIO" if info["eh_mes_cheio"] else "MÊS QUEBRADO"
-        if info["dias_cobrados"] > 0:
-            detalhe_dias = f"{info['dias_cobrados']}/{info['dias_base']} dias (dia {info['dia_ini']:02d} ao {info['dia_fim']:02d})"
-        else:
-            detalhe_dias = f"0/{info['dias_base']} dias"
-        print(f"{ref:<12} | {tipo:<14} | {detalhe_dias:<26} | {formatar_moeda_brl(info['valor_cobrado']):>16}")
-
-    print("-" * 78)
-    print(f"{'TOTAL ACUMULADO NO PERÍODO:':<58} | {formatar_moeda_brl(soma_total):>16}")
-    print("=" * 78 + "\n")
 
 
 # --- PROCESSAMENTO DO PERÍODO (PLANILHAS E PDFS) ---
@@ -1210,17 +1125,6 @@ def processar_periodo(
         if c and c.get("valor") is not None
     ]
 
-    if lista_celulas_alvo:
-        for c in lista_celulas_alvo:
-            aba_str = f"Aba '{c.get('nome_aba', '')}' - " if c.get("nome_aba") else ""
-            desc_str = f" [{c.get('descricao')}]" if c.get("descricao") else ""
-            imprimir_simulacao_cobranca(
-                data_inicio, data_fim, float(c["valor"]), f"{aba_str}Célula {c['coord']}{desc_str}"
-            )
-    else:
-        valor_mensal, origem_valor = extrair_valor_mensal_planilha(caminho_original)
-        imprimir_simulacao_cobranca(data_inicio, data_fim, valor_mensal, origem_valor)
-
     caminho_orig_resolvido = caminho_original.resolve()
     diretorio_original = caminho_original.parent
     nome_var = info_arquivo["nome_var"]
@@ -1230,7 +1134,7 @@ def processar_periodo(
     outro_nome_var = info_arquivo["outro_nome_var"]
 
     pasta_ex_atual, base_exercicios = localizar_exercicio_atual(caminho_original, ano_original)
-    _, mapa_meses_atual = obter_pasta_pdfs(pasta_ex_atual)
+    mapa_meses_atual = obter_pasta_pdfs(pasta_ex_atual)
 
     mapas_meses_por_ano = {ano_original: mapa_meses_atual}
     pastas_planilhas_por_ano = {ano_original: diretorio_original}
@@ -1269,9 +1173,9 @@ def processar_periodo(
             pastas_planilhas_por_ano[novo_ano] = obter_pasta_planilha_novo_ano(
                 pasta_ex_novo, nome_var, outro_nome_var
             )
-            _, mapas_meses_por_ano[novo_ano] = obter_pasta_pdfs(pasta_ex_novo)
+            mapas_meses_por_ano[novo_ano] = obter_pasta_pdfs(pasta_ex_novo)
 
-        info_mes_atual = calcular_cobranca_mes(novo_ano, novo_idx_mes + 1, data_inicio, data_fim, 1.0)
+        info_mes_atual = calcular_dias_mes(novo_ano, novo_idx_mes + 1, data_inicio, data_fim)
         sufixo_dias = "" if info_mes_atual["eh_mes_cheio"] else f" {info_mes_atual['dias_cobrados']}dias"
         novo_nome = f"{nome_var} - {nova_sigla} - {novo_ano}_{outro_nome_var}{sufixo_dias}{extensao}"
         novo_caminho = pastas_planilhas_por_ano[novo_ano] / novo_nome
@@ -1293,7 +1197,7 @@ def processar_periodo(
             continue
 
         alteracoes_mes = []
-        if alterar_planilha and lista_celulas_alvo:
+        if alterar_planilha and lista_celulas_alvo and not info_mes_atual["eh_mes_cheio"]:
             texto_baixo_mes = formatar_texto_linha_baixo(
                 linha_de_baixo, novo_ano, novo_idx_mes + 1, data_inicio, data_fim
             )
@@ -1301,17 +1205,18 @@ def processar_periodo(
                 formatar_texto_observacao(
                     linha_observacao, data_inicio, data_fim, dias_cobrados=info_mes_atual["dias_cobrados"]
                 )
-                if (total_mes == total_mes_fim and not info_mes_atual["eh_mes_cheio"])
+                if total_mes == total_mes_fim
                 else None
             )
-            fator_mes = info_mes_atual["valor_cobrado"]  # 1.0 se cheio, ou (dias / base) se quebrado
+            dias_cobrados_mes = info_mes_atual["dias_cobrados"]
+            dias_base_mes = info_mes_atual["dias_base"]
             for c in lista_celulas_alvo:
                 alteracoes_mes.append({
                     "idx_aba": c.get("idx_aba", 0),
                     "linha": c["linha"],
                     "coluna": c["coluna"],
-                    "novo_valor": float(c["valor"]) * fator_mes,
-                    "texto_original": c.get("texto", ""),
+                    "dias_cobrados": dias_cobrados_mes,
+                    "dias_base": dias_base_mes,
                     "texto_linha_original": linha_original,
                     "texto_linha_baixo": texto_baixo_mes,
                     "texto_linha_observacao": obs_mes,
