@@ -3,7 +3,6 @@ from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 import calendar
 from datetime import date
-import re
 
 from autorps import (
     MESES,
@@ -18,7 +17,6 @@ from autorps import (
     formatar_moeda_brl,
 )
 
-_RE_DIGITOS = re.compile(r"\D")
 _TECLAS_NAVEGACAO = {"BackSpace", "Delete", "Left", "Right", "Tab", "Return", "Escape"}
 
 
@@ -34,7 +32,7 @@ def formatar_digitacao_data(event, entry):
         return
 
     texto = entry.get()
-    digitos = _RE_DIGITOS.sub("", texto)[:8]
+    digitos = "".join(c for c in texto if c.isdigit())[:8]
     if len(digitos) <= 2:
         formatado = digitos
     elif len(digitos) <= 4:
@@ -557,9 +555,6 @@ def iniciar_interface():
         f"Conversão de PDF via: {resumo['metodo_usado']}",
     )
 
-
-selecionar_periodo = selecionar_periodo_e_celulas
-gerar_copias_anuais = iniciar_interface
 
 if __name__ == "__main__":
     iniciar_interface()
