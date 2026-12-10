@@ -1,5 +1,5 @@
 from pathlib import Path
-from datetime import date
+from datetime import date, datetime
 from functools import lru_cache
 import calendar
 import colorsys
@@ -48,7 +48,8 @@ _RE_NAO_NUM_MOEDA = re.compile(r"[^\d,.\-]")
 _RE_SO_MOEDA = re.compile(r"[R$\s\d.,\-]+")
 _RE_SUFIXO_DIAS = re.compile(r"\s+\d+\s*dias?$", re.IGNORECASE)
 _RE_XMLNS = re.compile(r'xmlns:([a-zA-Z0-9_\-]+)="([^"]+)"')
-_RE_DOC_CONTENT = re.compile(r"<office:document-content\b[^>]*>")
+_RE_DOC_ROOT = re.compile(r"<office:document-(?:content|styles)\b[^>]*>")
+_RE_ISO_DATA = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(.*)$")
 
 # Namespaces OpenDocument (.ods)
 _NS_TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
@@ -111,8 +112,27 @@ def _converter_texto_moeda(texto):
 
 
 @lru_cache(maxsize=32)
+def _indice_mes_por_nome(nome_mes):
+    alvo = normalizar_texto(nome_mes)
+    for idx, (sigla, nome) in enumerate(MESES, start=1):
+        if normalizar_texto(nome) == alvo or sigla == alvo:
+            return idx
+    return None
+
+
+@lru_cache(maxsize=32)
 def _regex_mes(mes_antigo):
-    return re.compile(re.escape(mes_antigo), re.IGNORECASE)
+    padrao = re.escape(mes_antigo).replace("ç", "[çc]").replace("Ç", "[ÇC]")
+    return re.compile(rf"(?<![A-Za-zÀ-ÿ]){padrao}(?![A-Za-zÀ-ÿ])", re.IGNORECASE)
+
+
+@lru_cache(maxsize=32)
+def _regex_sigla_ano(sigla_antiga, ano_antigo):
+    ano2 = f"{int(ano_antigo) % 100:02d}"
+    return re.compile(
+        rf"(?<![A-Za-zÀ-ÿ])({re.escape(sigla_antiga)})(\s*[/\-]\s*)({int(ano_antigo)}|{ano2})\b",
+        re.IGNORECASE,
+    )
 
 
 @lru_cache(maxsize=32)
@@ -120,22 +140,33 @@ def _regex_ano(ano_antigo):
     return re.compile(rf"\b{ano_antigo}\b")
 
 
+def _aplicar_caixa(modelo, destino):
+    if modelo.isupper():
+        return destino.upper()
+    if modelo[0].isupper():
+        return destino.capitalize()
+    return destino.lower()
+
+
 def substituir_mes_e_ano(texto, mes_antigo, mes_novo, ano_antigo, ano_novo):
-    ## Substitui o mês (mantendo caixa) e o ano (se tiver mudado). ##
+    ## Substitui o mês (por extenso ou sigla/ano, mantendo caixa) e o ano (se tiver mudado). ##
+    idx_antigo = _indice_mes_por_nome(mes_antigo)
+    idx_novo = _indice_mes_por_nome(mes_novo)
+
+    if idx_antigo and idx_novo and (idx_antigo != idx_novo or ano_novo != ano_antigo):
+        sigla_antiga = MESES[idx_antigo - 1][0]
+        sigla_nova = MESES[idx_novo - 1][0]
+
+        def repl_sigla_ano(match):
+            s_enc, sep, a_enc = match.groups()
+            nova_s = _aplicar_caixa(s_enc, sigla_nova)
+            novo_a = f"{int(ano_novo) % 100:02d}" if len(a_enc) == 2 else str(ano_novo)
+            return f"{nova_s}{sep}{novo_a}"
+
+        texto = _regex_sigla_ano(sigla_antiga, ano_antigo).sub(repl_sigla_ano, texto)
+
     if mes_antigo.lower() != mes_novo.lower():
-        mes_upper = mes_novo.upper()
-        mes_cap = mes_novo.capitalize()
-        mes_lower = mes_novo.lower()
-
-        def repl(match):
-            encontrado = match.group(0)
-            if encontrado.isupper():
-                return mes_upper
-            if encontrado[0].isupper():
-                return mes_cap
-            return mes_lower
-
-        texto = _regex_mes(mes_antigo).sub(repl, texto)
+        texto = _regex_mes(mes_antigo).sub(lambda m: _aplicar_caixa(m.group(0), mes_novo), texto)
 
     if ano_novo != ano_antigo:
         texto = _regex_ano(ano_antigo).sub(str(ano_novo), texto)
@@ -520,101 +551,205 @@ def _criar_linha_observacao_ods(root, linha_referencia_elem, texto_obs):
     return linha_obs
 
 
-def _alterar_celulas_xml_ods(texto_xml, alteracoes_celulas):
+def _coletar_slots_span(elem, run_atual):
+    ## Coleta recursivamente (obj, attr) de texto dentro de um <text:span> preservando sub-spans. ##
+    run_atual.append((elem, "text"))
+    for sub in list(elem):
+        if sub.tag.endswith("span"):
+            _coletar_slots_span(sub, run_atual)
+        else:
+            run_atual.append((sub, "tail"))
+    run_atual.append((elem, "tail"))
+
+
+def _substituir_mes_e_ano_na_arvore_ods(root, mes_antigo, mes_novo, ano_antigo, ano_novo):
+    ## Substitui mês/ano nos nomes de abas e em todos os <text:p> (incluindo <text:span> quebrados). ##
+    alterou = False
+    attr_tname = f"{{{_NS_TABLE}}}name"
+    for tabela in root.iter(f"{{{_NS_TABLE}}}table"):
+        nome = tabela.attrib.get(attr_tname)
+        if nome:
+            novo_nome = substituir_mes_e_ano(nome, mes_antigo, mes_novo, ano_antigo, ano_novo)
+            if novo_nome != nome:
+                tabela.attrib[attr_tname] = novo_nome
+                alterou = True
+
+    for p in root.iter(f"{{{_NS_TEXT}}}p"):
+        runs = []
+        run_atual = [(p, "text")]
+        for ch in list(p):
+            if ch.tag.endswith("span"):
+                _coletar_slots_span(ch, run_atual)
+            else:
+                runs.append(run_atual)
+                run_atual = [(ch, "tail")]
+        runs.append(run_atual)
+
+        alterou_p = False
+        for run in runs:
+            texto_unido = "".join(getattr(obj, attr) or "" for obj, attr in run)
+            if not texto_unido:
+                continue
+            texto_novo = substituir_mes_e_ano(texto_unido, mes_antigo, mes_novo, ano_antigo, ano_novo)
+            if texto_novo != texto_unido:
+                slot_destino = next(((o, a) for o, a in run if getattr(o, a)), run[0])
+                for obj, attr in run:
+                    setattr(obj, attr, texto_novo if (obj, attr) == slot_destino else None)
+                alterou = True
+                alterou_p = True
+
+        if alterou_p:
+            for ch in list(p):
+                if ch.tag.endswith("span") and not (ch.text or ch.tail or len(ch)):
+                    p.remove(ch)
+
+    return alterou
+
+
+def _atualizar_celulas_data_ods(root, mes_antigo, mes_novo, ano_antigo, ano_novo):
+    ## Atualiza células .ods do tipo data (office:date-value) cujo mês/ano coincide com o arquivo base. ##
+    idx_antigo = _indice_mes_por_nome(mes_antigo)
+    idx_novo = _indice_mes_por_nome(mes_novo)
+    if not idx_antigo or not idx_novo or (idx_antigo == idx_novo and ano_antigo == ano_novo):
+        return False
+
+    attr_date = f"{{{_NS_OFFICE}}}date-value"
+    padrao_mm_aaaa = f"{idx_antigo:02d}/{int(ano_antigo):04d}"
+    novo_mm_aaaa = f"{idx_novo:02d}/{int(ano_novo):04d}"
+    padrao_mm_aa = f"{idx_antigo:02d}/{int(ano_antigo) % 100:02d}"
+    novo_mm_aa = f"{idx_novo:02d}/{int(ano_novo) % 100:02d}"
+
+    alterou = False
+    for cel in root.iter(f"{{{_NS_TABLE}}}table-cell"):
+        val_data = cel.attrib.get(attr_date)
+        if not val_data:
+            continue
+        m = _RE_ISO_DATA.match(val_data)
+        if not m:
+            continue
+        y_s, m_s, d_s, resto = m.groups()
+        if int(y_s) == int(ano_antigo) and int(m_s) == idx_antigo:
+            dia_ant = int(d_s)
+            dia_novo = min(dia_ant, calendar.monthrange(int(ano_novo), idx_novo)[1])
+            cel.attrib[attr_date] = f"{int(ano_novo):04d}-{idx_novo:02d}-{dia_novo:02d}{resto}"
+            padrao_dd_mm_aaaa = f"{dia_ant:02d}/{padrao_mm_aaaa}"
+            novo_dd_mm_aaaa = f"{dia_novo:02d}/{novo_mm_aaaa}"
+            for p in cel.findall(f"{{{_NS_TEXT}}}p"):
+                txt = "".join(p.itertext())
+                novo_txt = (
+                    txt.replace(padrao_dd_mm_aaaa, novo_dd_mm_aaaa)
+                    .replace(padrao_mm_aaaa, novo_mm_aaaa)
+                    .replace(padrao_mm_aa, novo_mm_aa)
+                )
+                if novo_txt != txt:
+                    _definir_texto_celula_ods(cel, novo_txt)
+            alterou = True
+    return alterou
+
+
+def _processar_xml_ods(texto_xml, mes_antigo, mes_novo, ano_antigo, ano_novo, alteracoes_celulas=None):
     ##
-    # Duplica a linha da célula selecionada em cada aba, preservando o valor original na linha de cima,
-    # aplicando texto + 1 tom mais escuro + fórmula proporcional na linha de baixo e observação no último mês.
+    # Substitui mês/ano (inclusive em <text:span> quebrados e células de data) e, quando houver
+    # alterações de mês quebrado, duplica a linha com tom mais escuro, fórmula proporcional e OBS.
     ##
     lista_alt = _normalizar_lista_alteracoes(alteracoes_celulas)
-    if not lista_alt:
-        return texto_xml
+    precisa_xml = bool(lista_alt) or ("<text:span" in texto_xml) or ("office:date-value=" in texto_xml)
+    if not precisa_xml:
+        return substituir_mes_e_ano(texto_xml, mes_antigo, mes_novo, ano_antigo, ano_novo)
 
-    match_cabecalho = _RE_DOC_CONTENT.search(texto_xml)
+    match_cabecalho = _RE_DOC_ROOT.search(texto_xml)
     cabecalho_original = match_cabecalho.group(0) if match_cabecalho else None
 
     for prefixo, uri in _RE_XMLNS.findall(texto_xml):
         ET.register_namespace(prefixo, uri)
 
     root = ET.fromstring(texto_xml.encode("utf-8"))
-    tabelas = root.findall(f".//{{{_NS_TABLE}}}table")
-    attr_rep_lin = f"{{{_NS_TABLE}}}number-rows-repeated"
-    attr_formula = f"{{{_NS_TABLE}}}formula"
-    attr_val = f"{{{_NS_OFFICE}}}value"
-    attr_type = f"{{{_NS_OFFICE}}}value-type"
-    attr_currency = f"{{{_NS_OFFICE}}}currency"
-    attr_calcext_type = f"{{{_NS_CALCEXT}}}value-type"
+    mudou_datas = _atualizar_celulas_data_ods(root, mes_antigo, mes_novo, ano_antigo, ano_novo)
+    mudou_textos = _substituir_mes_e_ano_na_arvore_ods(root, mes_antigo, mes_novo, ano_antigo, ano_novo)
     usou_formula_of = False
 
-    for alt in lista_alt:
-        idx_aba = alt.get("idx_aba", 0)
-        if not (0 <= idx_aba < len(tabelas)):
-            continue
+    if not lista_alt and not mudou_textos and not mudou_datas:
+        return texto_xml
 
-        tabela = tabelas[idx_aba]
-        linha_alvo = int(alt["linha"])
-        coluna_alvo = int(alt.get("coluna", 1))
-        dias_cobrados = alt.get("dias_cobrados")
-        dias_base = alt.get("dias_base")
-        txt_lin_orig = alt.get("texto_linha_original", linha_original)
-        txt_lin_baixo = alt.get("texto_linha_baixo", linha_de_baixo)
-        txt_lin_obs = alt.get("texto_linha_observacao")
+    if lista_alt:
+        tabelas = root.findall(f".//{{{_NS_TABLE}}}table")
+        attr_rep_lin = f"{{{_NS_TABLE}}}number-rows-repeated"
+        attr_formula = f"{{{_NS_TABLE}}}formula"
+        attr_val = f"{{{_NS_OFFICE}}}value"
+        attr_type = f"{{{_NS_OFFICE}}}value-type"
+        attr_currency = f"{{{_NS_OFFICE}}}currency"
+        attr_calcext_type = f"{{{_NS_CALCEXT}}}value-type"
 
-        lin_atual = 1
-        for linha_elem in list(tabela):
-            if not linha_elem.tag.endswith("table-row"):
+        for alt in lista_alt:
+            idx_aba = alt.get("idx_aba", 0)
+            if not (0 <= idx_aba < len(tabelas)):
                 continue
-            rep_lin = int(linha_elem.attrib.get(attr_rep_lin, 1))
-            if lin_atual <= linha_alvo < lin_atual + rep_lin:
-                linha_elem = _desmembrar_elemento_repetido_ods(
-                    tabela, linha_elem, lin_atual, linha_alvo, rep_lin, attr_rep_lin
-                )
 
-                nova_linha_elem = copy.deepcopy(linha_elem)
+            tabela = tabelas[idx_aba]
+            linha_alvo = int(alt["linha"])
+            coluna_alvo = int(alt.get("coluna", 1))
+            dias_cobrados = alt.get("dias_cobrados")
+            dias_base = alt.get("dias_base")
+            txt_lin_orig = alt.get("texto_linha_original", linha_original)
+            txt_lin_baixo = alt.get("texto_linha_baixo", linha_de_baixo)
+            txt_lin_obs = alt.get("texto_linha_observacao")
 
-                # 1) Linha original: atualiza apenas o texto, mantendo valor/fórmula intactos
-                _atualizar_rotulo_texto_linha_ods(linha_elem, coluna_alvo, txt_lin_orig)
+            lin_atual = 1
+            for linha_elem in list(tabela):
+                if not linha_elem.tag.endswith("table-row"):
+                    continue
+                rep_lin = int(linha_elem.attrib.get(attr_rep_lin, 1))
+                if lin_atual <= linha_alvo < lin_atual + rep_lin:
+                    linha_elem = _desmembrar_elemento_repetido_ods(
+                        tabela, linha_elem, lin_atual, linha_alvo, rep_lin, attr_rep_lin
+                    )
 
-                # 2) Linha de baixo: texto de período, 1 tom mais escuro e fórmula proporcional
-                _atualizar_rotulo_texto_linha_ods(nova_linha_elem, coluna_alvo, txt_lin_baixo)
-                _aplicar_tom_mais_escuro_linha_ods(root, nova_linha_elem)
+                    nova_linha_elem = copy.deepcopy(linha_elem)
 
-                if dias_cobrados is not None and dias_base:
-                    cel_val = _obter_celula_coluna_ods(nova_linha_elem, coluna_alvo)
-                    if cel_val is not None:
-                        for k in list(cel_val.attrib.keys()):
-                            if k.endswith("formula") or k in (attr_val, attr_type, attr_currency, attr_calcext_type):
-                                del cel_val.attrib[k]
-                        for filho in list(cel_val):
-                            cel_val.remove(filho)
+                    # 1) Linha original: atualiza apenas o texto, mantendo valor/fórmula intactos
+                    _atualizar_rotulo_texto_linha_ods(linha_elem, coluna_alvo, txt_lin_orig)
 
-                        coord_orig = indices_para_coordenada(linha_alvo, coluna_alvo)
-                        cel_val.attrib[attr_formula] = f"of:=[.{coord_orig}]*{int(dias_cobrados)}/{int(dias_base)}"
-                        usou_formula_of = True
+                    # 2) Linha de baixo: texto de período, 1 tom mais escuro e fórmula proporcional
+                    _atualizar_rotulo_texto_linha_ods(nova_linha_elem, coluna_alvo, txt_lin_baixo)
+                    _aplicar_tom_mais_escuro_linha_ods(root, nova_linha_elem)
 
-                pos_linha = list(tabela).index(linha_elem)
-                tabela.insert(pos_linha + 1, nova_linha_elem)
-                linhas_inseridas = 1
+                    if dias_cobrados is not None and dias_base:
+                        cel_val = _obter_celula_coluna_ods(nova_linha_elem, coluna_alvo)
+                        if cel_val is not None:
+                            for k in list(cel_val.attrib.keys()):
+                                if k.endswith("formula") or k in (attr_val, attr_type, attr_currency, attr_calcext_type):
+                                    del cel_val.attrib[k]
+                            for filho in list(cel_val):
+                                cel_val.remove(filho)
 
-                # 3) Observação exclusiva no último mês
-                if txt_lin_obs:
-                    tabela.insert(pos_linha + 2, _criar_linha_observacao_ods(root, linha_elem, txt_lin_obs))
-                    linhas_inseridas = 2
+                            coord_orig = indices_para_coordenada(linha_alvo, coluna_alvo)
+                            cel_val.attrib[attr_formula] = f"of:=[.{coord_orig}]*{int(dias_cobrados)}/{int(dias_base)}"
+                            usou_formula_of = True
 
-                # Desconta do bloco de linhas vazias no final da aba para manter exatas 1.048.576 linhas
-                for lin_fim in reversed(list(tabela)):
-                    if lin_fim.tag.endswith("table-row"):
-                        rep_ult = int(lin_fim.attrib.get(attr_rep_lin, 1))
-                        if rep_ult > 100:
-                            lin_fim.attrib[attr_rep_lin] = str(rep_ult - linhas_inseridas)
-                            break
-                break
-            lin_atual += rep_lin
+                    pos_linha = list(tabela).index(linha_elem)
+                    tabela.insert(pos_linha + 1, nova_linha_elem)
+                    linhas_inseridas = 1
+
+                    # 3) Observação exclusiva no último mês
+                    if txt_lin_obs:
+                        tabela.insert(pos_linha + 2, _criar_linha_observacao_ods(root, linha_elem, txt_lin_obs))
+                        linhas_inseridas = 2
+
+                    # Desconta do bloco de linhas vazias no final da aba para manter exatas 1.048.576 linhas
+                    for lin_fim in reversed(list(tabela)):
+                        if lin_fim.tag.endswith("table-row"):
+                            rep_ult = int(lin_fim.attrib.get(attr_rep_lin, 1))
+                            if rep_ult > 100:
+                                lin_fim.attrib[attr_rep_lin] = str(rep_ult - linhas_inseridas)
+                                break
+                    break
+                lin_atual += rep_lin
 
     xml_saida = ET.tostring(root, encoding="utf-8", xml_declaration=False).decode("utf-8")
     if cabecalho_original:
         if usou_formula_of and "xmlns:of=" not in cabecalho_original:
             cabecalho_original = cabecalho_original[:-1] + ' xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">'
-        xml_saida = _RE_DOC_CONTENT.sub(cabecalho_original, xml_saida, count=1)
+        xml_saida = _RE_DOC_ROOT.sub(cabecalho_original, xml_saida, count=1)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + xml_saida
 
 
@@ -638,9 +773,10 @@ def _salvar_ods_de_matriz(itens_matriz, caminho_destino, mes_antigo, mes_novo, a
             novo_info = zipfile.ZipInfo(info_orig.filename, date_time=info_orig.date_time)
             novo_info.compress_type = info_orig.compress_type
             if eh_xml:
-                texto = substituir_mes_e_ano(dados, mes_antigo, mes_novo, ano_antigo, ano_novo)
-                if info_orig.filename == "content.xml" and lista_alt:
-                    texto = _alterar_celulas_xml_ods(texto, lista_alt)
+                alt_arquivo = lista_alt if info_orig.filename == "content.xml" else None
+                texto = _processar_xml_ods(
+                    dados, mes_antigo, mes_novo, ano_antigo, ano_novo, alteracoes_celulas=alt_arquivo
+                )
                 zout.writestr(novo_info, texto.encode("utf-8"))
             else:
                 zout.writestr(novo_info, dados)
@@ -649,6 +785,8 @@ def _salvar_ods_de_matriz(itens_matriz, caminho_destino, mes_antigo, mes_novo, a
 def duplicar_xlsx(caminho_base, caminho_destino, mes_antigo, mes_novo, ano_antigo, ano_novo, alteracao_celula=None):
     openpyxl = _importar_openpyxl()
     lista_alt = _normalizar_lista_alteracoes(alteracao_celula)
+    idx_antigo = _indice_mes_por_nome(mes_antigo)
+    idx_novo = _indice_mes_por_nome(mes_novo)
     wb = openpyxl.load_workbook(caminho_base)
 
     for sheet in wb.worksheets:
@@ -659,6 +797,15 @@ def duplicar_xlsx(caminho_base, caminho_destino, mes_antigo, mes_novo, ano_antig
                     cell.value = substituir_mes_e_ano(
                         cell.value, mes_antigo, mes_novo, ano_antigo, ano_novo
                     )
+                elif (
+                    isinstance(cell.value, (date, datetime))
+                    and idx_antigo
+                    and idx_novo
+                    and cell.value.year == int(ano_antigo)
+                    and cell.value.month == idx_antigo
+                ):
+                    dia_novo = min(cell.value.day, calendar.monthrange(int(ano_novo), idx_novo)[1])
+                    cell.value = cell.value.replace(year=int(ano_novo), month=idx_novo, day=dia_novo)
 
     for alt in lista_alt:
         idx_aba = alt.get("idx_aba", 0)
