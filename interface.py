@@ -550,8 +550,8 @@ def iniciar_interface():
         "Concluído",
         f"Período selecionado: {data_inicio.strftime('%d/%m/%Y')} a {data_fim.strftime('%d/%m/%Y')}\n\n"
         f"Células alteradas por aba:\n{resumo_abas}\n\n"
-        f"Planilhas criadas: {resumo['arquivos_criados']} | Puladas: {resumo['arquivos_pulados']}\n"
-        f"PDFs gerados: {resumo['pdfs_movidos']}\n\n"
+        f"Planilhas criadas: {resumo['arquivos_criados']} | Substituídas: {resumo['arquivos_atualizados']}\n"
+        f"PDFs gerados/atualizados: {resumo['pdfs_movidos']}\n\n"
         f"Conversão de PDF via: {resumo['metodo_usado']}",
     )
 
