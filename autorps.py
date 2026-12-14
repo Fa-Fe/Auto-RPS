@@ -137,7 +137,62 @@ def _regex_sigla_ano(sigla_antiga, ano_antigo):
 
 @lru_cache(maxsize=32)
 def _regex_ano(ano_antigo):
-    return re.compile(rf"\b{ano_antigo}\b")
+    return re.compile(rf"(?<!\d){int(ano_antigo)}(?!\d)")
+
+
+_RE_ANTES_MES_EXTENSO = re.compile(
+    r"(?<![A-Za-zÀ-ÿ])(?:janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|"
+    r"setembro|outubro|novembro|dezembro)(?:\s*(?:[/\-]|de)\s*|\s+)$",
+    re.IGNORECASE,
+)
+_RE_ANTES_MES_SIGLA = re.compile(
+    r"(?<![A-Za-zÀ-ÿ])(?:jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)(?:\s*[/\-]\s*|\s+)$",
+    re.IGNORECASE,
+)
+_RE_ANTES_PALAVRA_ANO = re.compile(
+    r"(?<![A-Za-zÀ-ÿ])(?:exerc[ií]cio|ano(?:\s*[- ]\s*base|\s+de)?|"
+    r"compet[eê]ncia|refer[eê]ncia|referente(?:\s+a)?)\s*[:/\-]?\s*$",
+    re.IGNORECASE,
+)
+_RE_ANTES_DATA_COMPLETA = re.compile(
+    r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])([/\-.])(?:0?[1-9]|1[0-2])\1$"
+)
+_RE_ANTES_COMPETENCIA_MM = re.compile(
+    r"(?<!\d)(?:0?[1-9]|1[0-2])\s*/\s*$"
+)
+_RE_PREFIXO_DOCUMENTO = re.compile(
+    r"(?:(?<![A-Za-zÀ-ÿ])(?:contrato|processo|ata|termo(?:\s+aditivo)?|aditivo|aditamento|"
+    r"portaria|edital|preg[aã]o|licita[çc][aã]o|of[ií]cio|memorando|protocolo|conv[eê]nio|"
+    r"decreto|lei|resolu[çc][aã]o|nota\s+fiscal|ordem\s+de\s+servi[çc]o|ct|arp|pae|os|ne|nf)"
+    r"(?:\s+(?:n[º°o\.]*|num\.?|n[úu]mero))?"
+    r"|(?<![A-Za-zÀ-ÿ])(?:n[º°]\.?|n\.?))\s*[:\-]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _deve_substituir_ano(antes, depois, texto_completo, ano_antigo):
+    ## Decide se uma ocorrência de `ano_antigo` é competência/data/exercício (True) ou documento/contrato (False). ##
+    if depois and depois[0] == "," and len(depois) > 1 and depois[1].isdigit():
+        return False
+
+    if texto_completo.strip() == str(ano_antigo):
+        return True
+
+    if (
+        _RE_ANTES_MES_EXTENSO.search(antes)
+        or _RE_ANTES_MES_SIGLA.search(antes)
+        or _RE_ANTES_PALAVRA_ANO.search(antes)
+        or _RE_ANTES_DATA_COMPLETA.search(antes)
+    ):
+        return True
+
+    m_mm = _RE_ANTES_COMPETENCIA_MM.search(antes)
+    if m_mm:
+        prefixo = antes[:m_mm.start()]
+        if not prefixo.endswith(("/", "-")) and not _RE_PREFIXO_DOCUMENTO.search(prefixo):
+            return True
+
+    return False
 
 
 def _aplicar_caixa(modelo, destino):
@@ -148,8 +203,8 @@ def _aplicar_caixa(modelo, destino):
     return destino.lower()
 
 
-def substituir_mes_e_ano(texto, mes_antigo, mes_novo, ano_antigo, ano_novo):
-    ## Substitui o mês (por extenso ou sigla/ano, mantendo caixa) e o ano (se tiver mudado). ##
+def substituir_mes_e_ano(texto, mes_antigo, mes_novo, ano_antigo, ano_novo, contexto_anterior=""):
+    ## Substitui mês e ano apenas em competências, datas e exercícios, preservando números de contrato/documento. ##
     idx_antigo = _indice_mes_por_nome(mes_antigo)
     idx_novo = _indice_mes_por_nome(mes_novo)
 
@@ -169,7 +224,17 @@ def substituir_mes_e_ano(texto, mes_antigo, mes_novo, ano_antigo, ano_novo):
         texto = _regex_mes(mes_antigo).sub(lambda m: _aplicar_caixa(m.group(0), mes_novo), texto)
 
     if ano_novo != ano_antigo:
-        texto = _regex_ano(ano_antigo).sub(str(ano_novo), texto)
+        ano_novo_str = str(ano_novo)
+        texto_completo = contexto_anterior + texto
+
+        def repl_ano(match):
+            antes = contexto_anterior + texto[:match.start()]
+            depois = texto[match.end():]
+            if _deve_substituir_ano(antes, depois, texto_completo, ano_antigo):
+                return ano_novo_str
+            return match.group(0)
+
+        texto = _regex_ano(ano_antigo).sub(repl_ano, texto)
 
     return texto
 
@@ -586,17 +651,23 @@ def _substituir_mes_e_ano_na_arvore_ods(root, mes_antigo, mes_novo, ano_antigo, 
         runs.append(run_atual)
 
         alterou_p = False
+        contexto_anterior = ""
         for run in runs:
             texto_unido = "".join(getattr(obj, attr) or "" for obj, attr in run)
-            if not texto_unido:
-                continue
-            texto_novo = substituir_mes_e_ano(texto_unido, mes_antigo, mes_novo, ano_antigo, ano_novo)
-            if texto_novo != texto_unido:
-                slot_destino = next(((o, a) for o, a in run if getattr(o, a)), run[0])
-                for obj, attr in run:
-                    setattr(obj, attr, texto_novo if (obj, attr) == slot_destino else None)
-                alterou = True
-                alterou_p = True
+            if texto_unido:
+                texto_novo = substituir_mes_e_ano(
+                    texto_unido, mes_antigo, mes_novo, ano_antigo, ano_novo,
+                    contexto_anterior=contexto_anterior,
+                )
+                if texto_novo != texto_unido:
+                    slot_destino = next(((o, a) for o, a in run if getattr(o, a)), run[0])
+                    for obj, attr in run:
+                        setattr(obj, attr, texto_novo if (obj, attr) == slot_destino else None)
+                    alterou = True
+                    alterou_p = True
+                contexto_anterior += texto_novo + " "
+            else:
+                contexto_anterior += " "
 
         if alterou_p:
             for ch in list(p):
@@ -653,7 +724,12 @@ def _processar_xml_ods(texto_xml, mes_antigo, mes_novo, ano_antigo, ano_novo, al
     # alterações de mês quebrado, duplica a linha com tom mais escuro, fórmula proporcional e OBS.
     ##
     lista_alt = _normalizar_lista_alteracoes(alteracoes_celulas)
-    precisa_xml = bool(lista_alt) or ("<text:span" in texto_xml) or ("office:date-value=" in texto_xml)
+    precisa_xml = (
+        bool(lista_alt)
+        or (ano_novo != ano_antigo)
+        or ("<text:span" in texto_xml)
+        or ("office:date-value=" in texto_xml)
+    )
     if not precisa_xml:
         return substituir_mes_e_ano(texto_xml, mes_antigo, mes_novo, ano_antigo, ano_novo)
 
@@ -1262,7 +1338,7 @@ def processar_periodo(
     celula_alvo=None,
     alterar_planilha=False,
 ):
-    ## Gera as planilhas e PDFs faltantes para todos os meses entre data_inicio e data_fim. ##
+    ## Gera ou atualiza as planilhas e PDFs para todos os meses entre data_inicio e data_fim (preservando a planilha base). ##
     extensao = caminho_original.suffix.lower()
     if extensao not in (".ods", ".xlsx"):
         raise ValueError(f"Formato '{extensao}' não suportado.")
@@ -1289,21 +1365,20 @@ def processar_periodo(
     itens_para_pdf = []
     caminhos_pdf_agendados = set()
 
-    def agendar_pdf_se_necessario(caminho_planilha, idx_mes, ano_ref):
+    def agendar_pdf(caminho_planilha, idx_mes, ano_ref):
         chave = caminho_planilha.resolve()
         if chave not in caminhos_pdf_agendados:
             caminhos_pdf_agendados.add(chave)
             itens_para_pdf.append((caminho_planilha, idx_mes, ano_ref))
 
-    pdf_original = mapa_meses_atual[indice_inicial] / f"{caminho_original.stem}.pdf"
-    if not pdf_original.exists():
-        agendar_pdf_se_necessario(caminho_original, indice_inicial, ano_original)
+    # Garante o PDF atualizado da planilha base (sem nunca alterar a planilha base em si)
+    agendar_pdf(caminho_original, indice_inicial, ano_original)
 
     # Carrega a matriz .ods 1 única vez em memória para evitar reabrir/descompactar o ZIP a cada mês
     matriz_ods_memoria = _carregar_matriz_ods_em_memoria(caminho_original) if extensao == ".ods" else None
 
     arquivos_criados = 0
-    arquivos_pulados = 0
+    arquivos_atualizados = 0
     total_mes_inicio = data_inicio.year * 12 + (data_inicio.month - 1)
     total_mes_fim = data_fim.year * 12 + (data_fim.month - 1)
 
@@ -1327,21 +1402,12 @@ def processar_periodo(
         novo_nome = f"{nome_var} - {nova_sigla} - {novo_ano}_{outro_nome_var}{sufixo_dias}{extensao}"
         novo_caminho = pastas_planilhas_por_ano[novo_ano] / novo_nome
 
-        pasta_destino_mes = mapas_meses_por_ano[novo_ano][novo_idx_mes]
-        caminho_pdf_esperado = pasta_destino_mes / f"{novo_caminho.stem}.pdf"
-
-        # Se for a própria planilha base selecionada, não altera o arquivo original
+        # Nunca altera a própria planilha base selecionada pelo usuário
         if novo_caminho.resolve() == caminho_orig_resolvido:
-            if not caminho_pdf_esperado.exists():
-                agendar_pdf_se_necessario(novo_caminho, novo_idx_mes, novo_ano)
+            agendar_pdf(novo_caminho, novo_idx_mes, novo_ano)
             continue
 
-        # Checa se a planilha já existe; se existir, não altera e segue para o próximo
-        if novo_caminho.exists():
-            arquivos_pulados += 1
-            if not caminho_pdf_esperado.exists():
-                agendar_pdf_se_necessario(novo_caminho, novo_idx_mes, novo_ano)
-            continue
+        ja_existia = novo_caminho.exists()
 
         alteracoes_mes = []
         if alterar_planilha and lista_celulas_alvo and not info_mes_atual["eh_mes_cheio"]:
@@ -1383,13 +1449,15 @@ def processar_periodo(
         except Exception as e:
             raise RuntimeError(f"Erro ao criar o arquivo {novo_nome}:\n{e}") from e
 
-        arquivos_criados += 1
-        if not caminho_pdf_esperado.exists():
-            agendar_pdf_se_necessario(novo_caminho, novo_idx_mes, novo_ano)
+        if ja_existia:
+            arquivos_atualizados += 1
+        else:
+            arquivos_criados += 1
+        agendar_pdf(novo_caminho, novo_idx_mes, novo_ano)
 
-    # Gera os PDFs necessários em pasta temporária e distribui nas pastas de cada mês/ano
+    # Gera/atualiza os PDFs em pasta temporária e distribui nas pastas de cada mês/ano
     lista_planilhas = [arq for arq, _, _ in itens_para_pdf]
-    metodo_usado = "Nenhum PDF precisou ser gerado (todos já existiam)"
+    metodo_usado = "Nenhum PDF precisou ser gerado"
     pdfs_movidos = 0
 
     if lista_planilhas:
@@ -1430,7 +1498,7 @@ def processar_periodo(
     return {
         "extensao": extensao,
         "arquivos_criados": arquivos_criados,
-        "arquivos_pulados": arquivos_pulados,
+        "arquivos_atualizados": arquivos_atualizados,
         "pdfs_movidos": pdfs_movidos,
         "metodo_usado": metodo_usado,
     }
